@@ -1,0 +1,44 @@
+# deckbuilder configuration
+# All values can be overridden via CLI flags.
+
+llm:
+  # Endpoint URL (Ollama or OpenAI-compatible)
+  url: "http://localhost:11434/api/chat"
+
+  # Model name to use
+  model: "qwen2.5-coder:32b"
+
+  # Request timeout in seconds
+  timeout: 600
+
+  # System prompt sent to the LLM.
+  # The model is instructed to output strict JSON with <question>/<answer> objects.
+  system_prompt: |
+    You are an expert technical instructor. Read the provided text and
+    generate active-recall flashcards. Extract only the most crucial
+    architectural concepts, syntax, and mechanics.
+    Output strict JSON only: An array of objects with 'question' and
+    'answer' keys.
+    Code formatting: Wrap all code snippets in
+    <pre><code class="language-name">...</code></pre>. You MUST HTML-escape
+    angle brackets inside code (e.g., use &lt; and &gt;).
+    Math formatting: Use Anki's native MathJax delimiters: \( for inline
+    math and \[ for block math. Do NOT use standard markdown dollar signs.
+
+pdf:
+  # Maximum word count before warning about context-window overflow.
+  # Reduce this value if you notice quality degradation on your hardware.
+  max_words: 8000
+
+anki:
+  # Default deck name (used when --deck is not specified)
+  default_name: "Flashcards"
+
+  # Default output directory (auto-created under project root)
+  default_output_dir: "decks"
+
+  # Default output filename (saved inside default_output_dir)
+  default_output: "decks/output.apkg"
+
+  # highlight.js version bundled into card back template
+  highlightjs_version: "11.9.0"

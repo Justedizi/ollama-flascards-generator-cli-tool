@@ -1,0 +1,11 @@
+[project]
+name = "flashcards-maker"
+version = "0.1.0"
+description = "CLI tool to extract text from PDFs, generate flashcards via local LLM, and compile Anki decks"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "PyMuPDF>=1.24.0",
+    "requests>=2.31.0",
+    "genanki",
+]
