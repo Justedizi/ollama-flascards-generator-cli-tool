@@ -1,34 +1,34 @@
 #!/usr/bin/env python3
 """
-deckbuilder.py - PDF-to-Anki flashcard pipeline using a local LLM.
+deckbuilder.py - PDF-to-Anki flashcard pipeline using a local LLM + AnkiConnect.
 
 Usage:
     python deckbuilder.py <pdf_path> --start <start_page> --end <end_page> \
-        --deck <deck_name> --out <output.apkg>
+        --deck <deck_name>
 
 Configuration is loaded from config.yaml (same directory as this script).
     CLI flags override config values.
+
+Flashcards are pushed directly into your running Anki instance via AnkiConnect
+    (default: http://localhost:8765). No .apkg files are generated.
 """
 
 import argparse
-import hashlib
 import json
 import os
 import re
 import sys
-from pathlib import Path
 from urllib.parse import urlparse
 
 import fitz
-import genanki
 import requests
 import yaml
 
 # ---------------------------------------------------------------------------
 # Config loader
 # ---------------------------------------------------------------------------
-SCRIPT_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = SCRIPT_DIR / "config.yaml"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else "."
+CONFIG_PATH = os.path.join(SCRIPT_DIR, "config.yaml")
 
 
 def load_config() -> dict:
@@ -53,34 +53,108 @@ def load_config() -> dict:
         "pdf": {"max_words": 8000},
         "anki": {
             "default_name": "Flashcards",
-            "default_output": "output.apkg",
-            "highlightjs_version": "11.9.0",
+            "ankiconnect_url": "http://localhost:8765",
         },
     }
-    if CONFIG_PATH.is_file():
-        try:
-            with open(CONFIG_PATH) as f:
-                data = yaml.safe_load(f) or {}
-            for section in fallback:
-                if section in data:
-                    fallback[section].update(data[section])
-            return fallback
-        except Exception as exc:
-            print(f"WARNING: Failed to parse {CONFIG_PATH}: {exc}", file=sys.stderr)
+    try:
+        with open(CONFIG_PATH) as f:
+            data = yaml.safe_load(f) or {}
+        for section in fallback:
+            if section in data:
+                fallback[section].update(data[section])
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        print(f"WARNING: Failed to parse {CONFIG_PATH}: {exc}", file=sys.stderr)
     return fallback
 
 
 CFG = load_config()
 
 # ---------------------------------------------------------------------------
+# AnkiConnect helpers
+# ---------------------------------------------------------------------------
+ANKICONNECT_URL = CFG["anki"].get("ankiconnect_url", "http://localhost:8765")
+ANKICONNECT_VERSION = 6
+
+
+def _anki_connect(action: str, params: dict = None) -> dict:
+    """Send a JSON-RPC call to AnkiConnect and return the result body."""
+    payload = {
+        "action": action,
+        "version": ANKICONNECT_VERSION,
+    }
+    if params is not None:
+        payload["params"] = params
+    try:
+        resp = requests.post(ANKICONNECT_URL, json=payload, timeout=10)
+        resp.raise_for_status()
+    except requests.ConnectionError:
+        print(
+            f"ERROR: Cannot reach AnkiConnect at {ANKICONNECT_URL}.\n"
+            "  Make sure Anki is running with the AnkiConnect add-on enabled.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    except requests.RequestException as exc:
+        print(f"ERROR: AnkiConnect request failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    body = resp.json()
+    if "error" in body and body["error"] is not None:
+        print(f"ERROR: AnkiConnect returned an error: {body['error']}", file=sys.stderr)
+        sys.exit(1)
+    return body.get("result", {})
+
+
+def ensure_deck(deck_name: str) -> None:
+    """Create the deck in Anki if it doesn't already exist."""
+    try:
+        _anki_connect("deckNames")
+    except SystemExit:
+        raise
+    try:
+        decks = _anki_connect("deckNames")
+        if deck_name not in decks:
+            _anki_connect("createDeck", {"deck": deck_name})
+            print(f"  -> Created new deck '{deck_name}' in Anki.")
+        else:
+            print(f"  -> Deck '{deck_name}' already exists in Anki.")
+    except Exception as exc:
+        print(f"WARNING: Could not verify deck existence: {exc}", file=sys.stderr)
+
+
+def push_cards_to_anki(cards: list[dict], deck_name: str) -> None:
+    """Push flashcards into Anki via AnkiConnect using the standard 'Basic' model."""
+    notes = [
+        {
+            "deckName": deck_name,
+            "modelName": "Basic",
+            "fields": {
+                "Front": card.get("question", ""),
+                "Back": card.get("answer", ""),
+            },
+            "tags": ["ai_generated"],
+        }
+        for card in cards
+    ]
+    if not notes:
+        print("WARNING: No cards to push to Anki.", file=sys.stderr)
+        return
+
+    try:
+        result = _anki_connect("addNotes", {"notes": notes})
+        added = result.get("note", 0) if isinstance(result, dict) else len(result)
+        print(f"  -> Successfully pushed {added} cards to Anki deck '{deck_name}'.")
+    except SystemExit:
+        raise
+    except Exception as exc:
+        print(f"ERROR: Failed to push cards to Anki: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+# ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
-
-def _dedup_id(name: str) -> int:
-    """Return a deterministic positive int derived from *name* for genanki IDs."""
-    return int(hashlib.sha256(name.encode()).hexdigest()[:8], 16) % (2**31)
-
-
 def extract_text(pdf_path: str, start: int, end: int) -> str:
     """Extract and clean text from *pdf_path* pages [*start*, *end*] (0-based)."""
     try:
@@ -182,67 +256,16 @@ def _parse_json(raw: str) -> list[dict]:
     sys.exit(1)
 
 # ---------------------------------------------------------------------------
-# Anki build
-# ---------------------------------------------------------------------------
-
-def build_deck(cards: list[dict], deck_name: str, out_path: str) -> None:
-    """Generate an Anki .apkg package from *cards*."""
-    model_id = _dedup_id(deck_name)
-    deck_id = _dedup_id(f"deck-{deck_name}")
-
-    hljs_ver = CFG["anki"]["highlightjs_version"]
-
-    model = genanki.Model(
-        model_id,
-        deck_name.upper(),
-        fields=[
-            {"name": "Question"},
-            {"name": "Answer"},
-        ],
-        templates=[
-            {
-                "name": "Card 1",
-                "qfmt": "{{Question}}",
-                "afmt": (
-                    '<div id="anki-card">'
-                    "{{FrontSide}}"
-                    "<hr id='answer'>"
-                    "{{Answer}}"
-                    "</div>"
-                    f"<script src='https://cdnjs.cloudflare.com/ajax/libs/"
-                    f"highlight.js/{hljs_ver}/highlight.min.js'></script>"
-                    "<script>"
-                    "document.querySelectorAll('pre code').forEach(function(block){"
-                    "hljs.highlightElement(block);});"
-                    "</script>"
-                ),
-            },
-        ],
-    )
-
-    deck = genanki.Deck(deck_id, deck_name)
-
-    for card in cards:
-        question = card.get("question", "")
-        answer = card.get("answer", "")
-        note = genanki.Note(model=model, fields=[question, answer])
-        deck.add_note(note)
-
-    package = genanki.Package(deck)
-    package.write_to_file(out_path)
-    print(f"SUCCESS: Deck written to {out_path}  ({len(cards)} cards)")
-
-# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
-
 def parse_args() -> argparse.Namespace:
     cfg_llm = CFG["llm"]
     cfg_anki = CFG["anki"]
 
     parser = argparse.ArgumentParser(
         description="Extract text from a PDF, generate flashcards via a "
-        "local LLM, and compile an Anki .apkg deck.",
+        "local LLM, and push flashcards directly into Anki via AnkiConnect.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "pdf_path",
@@ -266,11 +289,6 @@ def parse_args() -> argparse.Namespace:
         help=f"Name of the Anki deck (default: {cfg_anki['default_name']}).",
     )
     parser.add_argument(
-        "--out",
-        default=cfg_anki["default_output"],
-        help=f"Output .apkg file path (default: {cfg_anki['default_output']}).",
-    )
-    parser.add_argument(
         "--llm-url",
         default=cfg_llm["url"],
         help=f"URL of the local LLM endpoint (default: {cfg_llm['url']}).",
@@ -279,6 +297,11 @@ def parse_args() -> argparse.Namespace:
         "--model",
         default=cfg_llm["model"],
         help=f"Ollama model name (default: {cfg_llm['model']}).",
+    )
+    parser.add_argument(
+        "--ankiconnect",
+        default=None,
+        help="Override AnkiConnect URL (default: from config.yaml).",
     )
     return parser.parse_args()
 
@@ -292,15 +315,13 @@ def main() -> None:
 
     cfg_llm = CFG["llm"]
 
-    out_path = Path(args.out)
-    if out_path.is_dir() or out_path.suffix != ".apkg":
-        out_path = out_path.with_suffix("")
-        out_path = SCRIPT_DIR / "decks" / f"{args.deck.replace(' ', '_')}.apkg"
-    if not out_path.is_absolute():
-        out_path = SCRIPT_DIR / "decks" / out_path.name
+    # Resolve AnkiConnect URL (CLI override -> config -> default)
+    global ANKICONNECT_URL
+    ANKICONNECT_URL = args.ankiconnect or CFG["anki"].get(
+        "ankiconnect_url", "http://localhost:8765"
+    )
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Output folder: {out_path.parent.resolve()}")
+    print(f"AnkiConnect endpoint: {ANKICONNECT_URL}")
 
     print(f"Extracting text from {args.pdf_path} (pages {args.start}-{args.end})...")
     text = extract_text(args.pdf_path, args.start, args.end)
@@ -316,8 +337,10 @@ def main() -> None:
     )
     print(f"  -> {len(cards)} flashcards received.")
 
-    print("Building Anki package ...")
-    build_deck(cards, args.deck, str(out_path))
+    print("Pushing flashcards into Anki ...")
+    ensure_deck(args.deck)
+    push_cards_to_anki(cards, args.deck)
+    print("SUCCESS: Flashcards pushed directly into Anki.")
 
 
 if __name__ == "__main__":

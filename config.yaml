@@ -6,7 +6,7 @@ llm:
   url: "http://localhost:11434/api/chat"
 
   # Model name to use
-  model: "qwen2.5-coder:32b"
+  model: "q3.6:27b"
 
   # Request timeout in seconds
   timeout: 600
@@ -34,11 +34,5 @@ anki:
   # Default deck name (used when --deck is not specified)
   default_name: "Flashcards"
 
-  # Default output directory (auto-created under project root)
-  default_output_dir: "decks"
-
-  # Default output filename (saved inside default_output_dir)
-  default_output: "decks/output.apkg"
-
-  # highlight.js version bundled into card back template
-  highlightjs_version: "11.9.0"
+  # AnkiConnect web server URL (must match your running Anki instance)
+  ankiconnect_url: "http://localhost:8765"
